@@ -7194,7 +7194,7 @@ async def test_a_stray_submit_from_composition_overrules_a_video_no_1968(
     """The video twin, on a typed error whose class would say ``retry``."""
     from unittest.mock import MagicMock
 
-    from gflow_cli.errors import FlowAppError
+    from gflow_cli.errors import FlowAppError, GFlowError
 
     page = FakePage()
 
@@ -7222,7 +7222,7 @@ async def test_a_stray_submit_from_composition_overrules_a_video_no_1968(
         AsyncMock(return_value=(PROJ, composer, "classic")),
     )
 
-    with pytest.raises(FlowAppError) as info:
+    with pytest.raises(GFlowError) as info:
         await migrated_composer.run_video(
             page,
             GenerateVideoRequest(prompt="a crane"),
@@ -7236,6 +7236,8 @@ async def test_a_stray_submit_from_composition_overrules_a_video_no_1968(
     stray_left = stray in ("composing", "at_gate")
     expected = ("maybe", "reconcile") if stray_left else ("no", "retry")
     assert (info.value.charged, info.value.resolved_next_action()) == expected
+    # #2018: a submit that left before the click stops the run there, before gflow clicks.
+    assert ("already left" in info.value.detail) is stray_left
 
 
 async def test_gflows_own_image_submit_is_not_counted_as_a_stray_1968(
@@ -7419,3 +7421,91 @@ async def test_a_wrong_image_submit_behind_another_rpc_is_aborted_before_it_is_s
     predicate = page.routes[0][0]
     assert predicate is _mc_submit_observe._is_image_submit  # pyright: ignore[reportPrivateUsage]
     assert predicate(_batch_url("WuwhI,ogiZ0b"))
+
+
+async def test_a_stray_image_submit_during_composition_stops_the_run_before_the_click_2018(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A submit that left while composing (a stray Enter in a closing picker) must not be
+    followed by gflow's own click: Flow could bill both. The run ends ``maybe``, not retry."""
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports.migrated_composer import MigratedComposer, run_images
+    from gflow_cli.errors import GFlowError
+
+    page = _image_page()
+    send_prompt = MigratedComposer.send_prompt
+    clicks: list[str] = []
+
+    async def _prompt_then_stray(self: Any, target: Any, *args: Any, **kwargs: Any) -> None:
+        await send_prompt(self, target, *args, **kwargs)
+        target._fire_request(_batch_url("ogiZ0b"))
+        await asyncio.sleep(0)
+
+    async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    real_click = MigratedComposer._click
+
+    async def _click(self: Any, target: Any, locator: Any, *, named: str, timeout: int) -> None:
+        clicks.append(named)
+        if named != _mc_common.SUBMIT_BUTTON:
+            await real_click(self, target, locator, named=named, timeout=timeout)
+
+    monkeypatch.setattr(MigratedComposer, "send_prompt", _prompt_then_stray)
+    monkeypatch.setattr(MigratedComposer, "_pre_submit_gate", _nothing)
+    monkeypatch.setattr(MigratedComposer, "_await_submit_enabled", _nothing)
+    monkeypatch.setattr(MigratedComposer, "_click", _click)
+
+    with pytest.raises(GFlowError) as info:
+        await run_images(page, GenerateImageRequest(prompt="a blue cup"), project_id="p1")
+
+    assert _mc_common.SUBMIT_BUTTON not in clicks
+    assert (info.value.charged, info.value.retryable) == ("maybe", False)
+    assert info.value.resolved_next_action() == "reconcile"
+    assert "already left" in info.value.detail
+
+
+async def test_a_stray_video_submit_during_composition_stops_the_run_before_the_click_2018(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The video twin of the image case above."""
+    from unittest.mock import MagicMock
+
+    from gflow_cli.errors import GFlowError
+
+    page = FakePage()
+    clicks: list[str] = []
+
+    async def _observe(*_args: Any, before_click: Any, **_kwargs: Any) -> Any:
+        before_click()
+        clicks.append("click")
+        raise AssertionError("gflow clicked after a stray submit")
+
+    async def _send_prompt(*_args: Any, **_kwargs: Any) -> None:
+        page._fire_request(_batch_url("ogiZ0b"))
+        await asyncio.sleep(0)
+
+    composer = MagicMock()
+    composer.apply_video_settings = AsyncMock(return_value=None)
+    composer.send_prompt = _send_prompt
+    composer.submit_and_observe = _observe
+    monkeypatch.setattr(
+        migrated_composer,
+        "_prepare_video_composer",
+        AsyncMock(return_value=(PROJ, composer, "classic")),
+    )
+
+    with pytest.raises(GFlowError) as info:
+        await migrated_composer.run_video(
+            page,
+            GenerateVideoRequest(prompt="a crane"),
+            project_id=PROJ,
+            save=AsyncMock(),
+            poll_timeout_s=2.0,
+            download=True,
+            on_started=None,
+        )
+
+    assert clicks == []
+    assert (info.value.charged, info.value.retryable) == ("maybe", False)
+    assert info.value.resolved_next_action() == "reconcile"

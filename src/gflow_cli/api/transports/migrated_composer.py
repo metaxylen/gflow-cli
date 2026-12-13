@@ -55,7 +55,11 @@ from gflow_cli.api.dto import (
 from gflow_cli.api.image import (
     Model as ImageModel,  # noqa: F401 # pyright: ignore[reportUnusedImport]
 )
-from gflow_cli.api.submit_policy import mark_possibly_billed, overruled_by_stray_submit
+from gflow_cli.api.submit_policy import (
+    mark_possibly_billed,
+    overruled_by_stray_submit,
+    refuse_click_after_stray_submit,
+)
 from gflow_cli.api.transports import _mc_media, migrated_existing_frames
 from gflow_cli.api.transports._common import (
     extract_project_id,
@@ -532,6 +536,17 @@ def attach_submit_evidence(
             mark_possibly_billed(exc)
 
 
+def _closed_unless_stray(watch: SubmitWatch) -> Callable[[], None]:
+    """``before_click`` for a composed run: stop the watch, and refuse gflow's own click
+    when a submit already left while composing (#2018)."""
+
+    def before_click() -> None:
+        watch.close()
+        refuse_click_after_stray_submit(watch.seen)
+
+    return before_click
+
+
 async def run_video(
     page: Page,
     request: GenerateVideoRequest,
@@ -634,7 +649,7 @@ async def run_video(
             expect_end_media_id=end_media_id,
             reference_ids=reference_ids,
             entity_ids=entity_ids,
-            before_click=watch.close,
+            before_click=_closed_unless_stray(watch),
         )
     return await finish_video_result(
         composer,
@@ -776,7 +791,7 @@ async def run_images(
             request,
             reference_ids=reference_ids,
             entity_ids=tuple(e for e in entity_ids if e),
-            before_click=watch.close,
+            before_click=_closed_unless_stray(watch),
         )
 
 

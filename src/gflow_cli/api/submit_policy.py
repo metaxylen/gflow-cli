@@ -24,6 +24,7 @@ from gflow_cli.errors import (
     CONTENT_SAFETY_REASONS,
     ContentPolicyError,
     GFlowError,
+    UiSelectorDriftError,
     WireFormatError,
     clear_uncharged,
 )
@@ -141,6 +142,30 @@ def overruled_by_stray_submit(sent: Callable[[], bool]) -> Generator[None]:
             elif exc.charged == "no":
                 mark_possibly_billed(exc)
         raise
+
+
+def refuse_click_after_stray_submit(sent: Callable[[], bool]) -> None:
+    """Refuse gflow's own submit click once a submit already left the page (#2018).
+
+    A stray Enter on a closed ``@`` picker submits the composer, and Flow may accept and
+    bill it, so a click would risk a second billed generation. The run ends before it:
+    ``charged: maybe``, reconcile rather than retry."""
+    if not sent():
+        return
+    raise UiSelectorDriftError(
+        detail=(
+            "migrated host: a generation submit already left the page while the prompt was "
+            "composed, so gflow did not click Create; Flow may have accepted and billed that "
+            "submit (host=migrated)"
+        ),
+        remediation_hint=(
+            "Open the project on flow.google.com and check whether a generation started "
+            "before re-running, since a re-run can bill again."
+        ),
+        retryable=False,
+        charged="maybe",
+        next_action="reconcile",
+    )
 
 
 def note_finished(verdict: GFlowError, media_ids: Sequence[str], recover_hint: str) -> None:
