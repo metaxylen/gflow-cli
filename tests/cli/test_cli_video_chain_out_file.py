@@ -226,9 +226,9 @@ def test_a_failed_move_keeps_the_clip_and_removes_its_partial_copy(
     tmp_path: Path, _capture: structlog.testing.LogCapture
 ) -> None:
     """A move that dies mid-copy leaves no half file, and the paid clip stays recorded."""
-    import shutil
+    from gflow_cli import paths
 
-    real_move = shutil.move
+    real_move = paths.move_file
     calls = 0
 
     def _move(src: Any, dst: Any) -> Any:
@@ -241,7 +241,7 @@ def test_a_failed_move_keeps_the_clip_and_removes_its_partial_copy(
 
     flow = _Flow(tmp_path)
     out = tmp_path / "out"
-    with patch("shutil.move", _move):
+    with patch.object(paths, "move_file", _move):
         result, catalog = _invoke(
             tmp_path, flow, links=2, args=["--out-file", str(out / "clip.mp4")]
         )
