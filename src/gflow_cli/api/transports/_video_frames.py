@@ -122,21 +122,39 @@ class FrameAttachMixin(ReferenceAttachMixin):
         out_dir: Path | None,
         timeout_s: float = 120.0,
     ) -> None:
-        """Attach a remote image (by display name) into an I2V frame slot."""
+        """Attach a remote image (by display name) into an I2V frame slot.
+
+        An engine timeout in the picker (Playwright's or Patchright's class) is raised as a
+        typed, retryable ``TransportTimeoutError``: nothing has been submitted yet (#2014).
+        """
+        from gflow_cli.api._engine import engine_timeout_errors  # noqa: PLC0415
+
         slot = await VideoGenerationMixin._resolve_frame_slot(
             page, slot_index, label, out_dir=out_dir, wait_ms=12000
         )
-        await slot.click()
-        await page.wait_for_timeout(1000)  # media dialog opens
+        try:
+            await slot.click()
+            await page.wait_for_timeout(1000)  # media dialog opens
 
-        await VideoGenerationMixin._pick_option_and_include(
-            page,
-            name,
-            surface="remote_frame_include",
-            detail=f"{label} remote frame",
-            out_dir=out_dir,
-            dialog_timeout_s=timeout_s,
-        )
+            await VideoGenerationMixin._pick_option_and_include(
+                page,
+                name,
+                surface="remote_frame_include",
+                detail=f"{label} remote frame",
+                out_dir=out_dir,
+                dialog_timeout_s=timeout_s,
+            )
+        except engine_timeout_errors() as exc:
+            raise TransportTimeoutError(
+                detail=f"Timed out attaching the {label} frame {name!r} in Flow's picker.",
+                route="ui_automation.remote_frame_attach",
+                remediation_hint=(
+                    "Re-run the command, or pass the image's media UUID or a local file "
+                    "as the frame."
+                ),
+                charged="no",
+                retryable=True,
+            ) from exc
         log.info("ui_automation_video.remote_frame_attached", slot=label, display_name=name)
 
     @staticmethod

@@ -659,3 +659,56 @@ async def test_a_navigation_that_never_left_a_stale_landing_page_is_a_timeout() 
             page_label="the page",
             no_write_note="nothing was submitted.",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_both_engines")
+@pytest.mark.parametrize("where", ["slot", "tile", "include"])
+async def test_remote_frame_picker_timeout_types_as_transport_timeout(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """#2014: an engine timeout in the I2V remote-frame picker is typed, not raw."""
+    from gflow_cli.api.transports import _video_frames  # noqa: PLC0415
+
+    boom = _PatchrightTimeout("occluded by overlay")
+    slot = SimpleNamespace(click=AsyncMock(side_effect=boom if where == "slot" else None))
+    monkeypatch.setattr(
+        _video_frames.VideoGenerationMixin,
+        "_resolve_frame_slot",
+        staticmethod(AsyncMock(return_value=slot)),
+    )
+    search_loc = SimpleNamespace(press_sequentially=AsyncMock())
+    dialog_loc = SimpleNamespace(last=SimpleNamespace(wait_for=AsyncMock(side_effect=RuntimeError)))
+    tile_loc = SimpleNamespace(
+        first=SimpleNamespace(
+            wait_for=AsyncMock(side_effect=boom if where == "tile" else None),
+            click=AsyncMock(),
+        )
+    )
+    include = SimpleNamespace(click=AsyncMock(side_effect=boom if where == "include" else None))
+    monkeypatch.setattr(
+        _video_references.VideoGenerationMixin,
+        "_remote_option_tile",
+        staticmethod(lambda _p, _n: tile_loc),
+    )
+    monkeypatch.setattr(
+        _video_references.VideoGenerationMixin,
+        "_resolve_include_action",
+        staticmethod(AsyncMock(return_value=include)),
+    )
+
+    def _locate(sel: str) -> Any:
+        if sel == _video_references.PICKER_SEARCH_INPUT:
+            return search_loc
+        return dialog_loc
+
+    page = SimpleNamespace(locator=_locate, wait_for_timeout=AsyncMock())
+
+    with pytest.raises(TransportTimeoutError) as caught:
+        await _video_frames.VideoGenerationMixin._attach_remote_frame(  # type: ignore[arg-type]  # noqa: SLF001
+            page, 0, "First", "cabin-ab12", out_dir=None
+        )
+    assert caught.value.charged == "no"
+    assert is_retryable(caught.value)
+    assert exit_code_for(caught.value) == 9
+    assert "cabin-ab12" in str(caught.value)
