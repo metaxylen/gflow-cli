@@ -225,6 +225,10 @@ async worker (which mirrors its `generation_queue.error_json` failure into
   generation did not, and `gflow data download <media_id>` recovers it for free. An
   HTTP error answer on the signed URL (e.g. an expired link) is the same
   `MediaDownloadError` and marks it the same way (#941; it was exit 7 and stayed `pending`).
+- `gflow data download <media_id>` (and its MCP twin) that recovers a clip whole marks the
+  asset `MEDIA_GENERATION_STATUS_SUCCESSFUL` and completes the `started` operation that
+  produced it (#2034). An operation already recorded as `failed` keeps that outcome, and a
+  recovery that fails changes neither row.
 - A poll that COMPLETES with a Flow-reported failure (`succeeded=false`) is
   recorded as `failed` with `error_type=generation-failed` and the
   `failure_reasons` enum codes as detail (the free-text `error_message`

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ log = structlog.get_logger(__name__)
 
 _ROUTE = "data.download"
 _ROUTE_DATA_MEDIA = "data.media"
+_SUCCESSFUL = "MEDIA_GENERATION_STATUS_SUCCESSFUL"
 
 __all__ = ["MediaCheck", "_ROUTE_DATA_MEDIA", "check_media", "download_media", "resolve_asset"]
 
@@ -240,6 +242,36 @@ def record_local_file(asset: AssetLookup, path: Path, size: int) -> None:
         )
 
 
+def settle_recovered_asset(asset: AssetLookup, *, workflow_id: str | None) -> None:
+    """Close the catalog record of a clip that recovery has fetched whole (#2034).
+
+    A clip still rendering when its command ended is left as a pending asset with a
+    ``started`` operation, and the command points to ``gflow data download``. Recovery
+    verified the bytes, so the asset is marked successful and a ``started`` operation that
+    produced it is completed. An operation recorded as failed keeps its own outcome.
+    """
+    settings = get_settings()
+    with DataStore.open(settings.resolved_db_path()) as store:
+        repo = DataRepository(store)
+        repo.update_asset_status(
+            asset.profile_name,
+            asset.flow_media_id,
+            _SUCCESSFUL,
+            workflow_id=workflow_id or None,
+        )
+        operation = repo.get_operation_for_output_asset(
+            asset.profile_name, asset.flow_media_id, None
+        )
+        if operation is not None and operation.status is OperationStatus.STARTED:
+            repo.update_operation_status(
+                operation.id,
+                OperationStatus.SUCCEEDED,
+                datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                None,
+                None,
+            )
+
+
 async def download_media(
     *,
     media_id: str,
@@ -272,6 +304,7 @@ async def download_media(
             )
 
     record_local_file(asset, clip.path, clip.bytes)
+    settle_recovered_asset(asset, workflow_id=clip.workflow_id)
     log.info(
         "data.download.recovered",
         media_id=media_id,

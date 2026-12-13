@@ -283,6 +283,100 @@ class TestDownloadMedia:
         assert "simpler prompt" not in problem.get("remediation_hint", "")
 
 
+class TestRecoveryClosesTheCatalogRecord:
+    """#2034: a recovered clip is no longer listed as pending with a ``started`` operation."""
+
+    @staticmethod
+    def _stub_recovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recover: Any) -> None:
+        monkeypatch.setattr("gflow_cli.services.media_recovery._session_dir", lambda _n: tmp_path)
+        monkeypatch.setattr("gflow_cli.api.client.FlowApiClient", _Client)
+        monkeypatch.setattr("gflow_cli.api.transports.migrated_recover.recover_clip", recover)
+
+    @staticmethod
+    def _state(catalog: Path) -> tuple[str, str, str | None]:
+        with DataStore.open(catalog) as store:
+            asset_status = store.conn.execute(
+                "SELECT status FROM assets WHERE profile_name = 'alice'"
+                " AND flow_media_id = 'vid-media-alice-0'"
+            ).fetchone()[0]
+            op = store.conn.execute(
+                "SELECT o.status, o.completed_at FROM operations o"
+                " JOIN operation_assets oa ON oa.operation_id = o.id"
+                " JOIN assets a ON a.id = oa.asset_id"
+                " WHERE a.profile_name = 'alice' AND a.flow_media_id = 'vid-media-alice-0'"
+                " AND oa.role = 'output'"
+            ).fetchone()
+        return asset_status, op[0], op[1]
+
+    @pytest.mark.asyncio
+    async def test_a_recovered_clip_settles_its_asset_and_operation(
+        self, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gflow_cli.api.transports.migrated_recover import RecoveredClip
+
+        _set_asset_status(catalog, "pending")
+        _set_operation_status(catalog, "started")
+        written = tmp_path / "out" / "vid-media-alice-0.mp4"
+        written.parent.mkdir(parents=True)
+        written.write_bytes(MP4)
+
+        async def _recover(_page: Any, **kwargs: Any) -> RecoveredClip:
+            return RecoveredClip(
+                media_id=kwargs["media_id"], workflow_id="wf-1", path=written, bytes=len(MP4)
+            )
+
+        self._stub_recovery(monkeypatch, tmp_path, _recover)
+
+        await download_media(media_id="vid-media-alice-0", profile="alice", out_dir=written.parent)
+
+        asset_status, op_status, completed_at = self._state(catalog)
+        assert asset_status == "MEDIA_GENERATION_STATUS_SUCCESSFUL"
+        assert op_status == "succeeded"
+        assert completed_at
+
+    @pytest.mark.asyncio
+    async def test_a_failed_recovery_leaves_both_unchanged(
+        self, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_asset_status(catalog, "pending")
+        _set_operation_status(catalog, "started")
+
+        async def _fails(_page: Any, **_kwargs: Any) -> None:
+            raise WireFormatError(detail="not an mp4")
+
+        self._stub_recovery(monkeypatch, tmp_path, _fails)
+
+        with pytest.raises(WireFormatError):
+            await download_media(media_id="vid-media-alice-0", profile="alice", out_dir=None)
+
+        asset_status, op_status, _ = self._state(catalog)
+        assert (asset_status, op_status) == ("pending", "started")
+
+    @pytest.mark.asyncio
+    async def test_a_failed_operation_is_not_rewritten_as_succeeded(
+        self, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a ``started`` operation is closed: a recorded failure keeps its own history."""
+        from gflow_cli.api.transports.migrated_recover import RecoveredClip
+
+        _set_operation_status(catalog, "failed")
+        written = tmp_path / "out" / "vid-media-alice-0.mp4"
+        written.parent.mkdir(parents=True)
+        written.write_bytes(MP4)
+
+        async def _recover(_page: Any, **kwargs: Any) -> RecoveredClip:
+            return RecoveredClip(
+                media_id=kwargs["media_id"], workflow_id="wf-1", path=written, bytes=len(MP4)
+            )
+
+        self._stub_recovery(monkeypatch, tmp_path, _recover)
+
+        await download_media(media_id="vid-media-alice-0", profile="alice", out_dir=written.parent)
+
+        _, op_status, _ = self._state(catalog)
+        assert op_status == "failed"
+
+
 class _Client:
     """Stands in for ``FlowApiClient``: the page is never touched by the stubs."""
 
