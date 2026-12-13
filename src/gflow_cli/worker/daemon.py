@@ -179,10 +179,10 @@ def _relocate_video_output_file(result: VideoResult, output_file_val: str | None
         output_file = Path(output_file_val)
         output_file.parent.mkdir(parents=True, exist_ok=True)
         if result.local_path != output_file:
-            import shutil
+            from gflow_cli.paths import move_file
 
-            # Not Path.replace: a rename across mounts raises EXDEV (#1114).
-            shutil.move(result.local_path, output_file)
+            # Across mounts too (#1114), and never a partial file at output_file (#2036).
+            move_file(result.local_path, output_file)
             return replace(result, local_path=output_file)
     return result
 

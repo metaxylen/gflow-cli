@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -365,11 +366,18 @@ class TestPredictableOutputFlag:
         from gflow_cli.api.video import VideoResult, VideoStatus
         from gflow_cli.paths import relocate_video_output
 
-        def cross_device(src: object, dst: object, *a: object, **k: object) -> None:
-            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename, real_replace = os.rename, os.replace
 
-        monkeypatch.setattr(os, "rename", cross_device)
-        monkeypatch.setattr(os, "replace", cross_device)
+        def cross_device(real: Any) -> Any:  # only a rename between the two folders crosses
+            def fake(src: Any, dst: Any, *a: Any, **k: Any) -> None:
+                if Path(src).parent != Path(dst).parent:
+                    raise OSError(errno.EXDEV, "Invalid cross-device link")
+                real(src, dst, *a, **k)
+
+            return fake
+
+        monkeypatch.setattr(os, "rename", cross_device(real_rename))
+        monkeypatch.setattr(os, "replace", cross_device(real_replace))
 
         src = tmp_path / "tmp" / "media.mp4"
         src.parent.mkdir()
@@ -385,3 +393,44 @@ class TestPredictableOutputFlag:
         assert relocated.local_path == out_file
         assert out_file.read_bytes() == b"clip"
         assert not src.exists()
+
+    def test_relocate_video_output_failed_copy_leaves_no_partial_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#2036: a copy across mounts that fails part-way leaves nothing at the destination.
+
+        The staged clip is kept, so the caller can still report where the billed clip is.
+        """
+        import errno
+        import os
+        import shutil
+
+        from gflow_cli.api.video import VideoResult, VideoStatus
+        from gflow_cli.paths import relocate_video_output
+
+        def cross_device(src: object, dst: object, *a: object, **k: object) -> None:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        def copy_half_then_fail(src: Any, dst: Any, *a: Any, **k: Any) -> None:
+            Path(dst).write_bytes(Path(src).read_bytes()[:2])  # the disk filled mid-copy
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "rename", cross_device)
+        monkeypatch.setattr(os, "replace", cross_device)
+        monkeypatch.setattr(shutil, "copy2", copy_half_then_fail)
+        monkeypatch.setattr(shutil, "copyfile", copy_half_then_fail)
+
+        src = tmp_path / "tmp" / "media.mp4"
+        src.parent.mkdir()
+        src.write_bytes(b"clip")
+        res = VideoResult(
+            status=VideoStatus(media_id="m", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+            local_path=src,
+        )
+        out_file = tmp_path / "other_mount" / "out.mp4"
+
+        with pytest.raises(OSError, match="No space left"):
+            relocate_video_output(res, out_file)
+
+        assert src.read_bytes() == b"clip"
+        assert list(out_file.parent.iterdir()) == []

@@ -1540,3 +1540,40 @@ async def test_worker_i2i_with_only_a_local_ref_plans_the_measured_launch(
 
     assert client_cls.call_args.kwargs["visibility"] is launch
     worker.close()
+
+
+def test_worker_output_file_failed_copy_leaves_no_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2036: the MCP queued path keeps the staged clip and writes no partial output_file."""
+    import errno
+    import os
+    import shutil
+
+    from gflow_cli.worker import daemon
+
+    def cross_device(src: Any, dst: Any, *a: Any, **k: Any) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    def copy_half_then_fail(src: Any, dst: Any, *a: Any, **k: Any) -> None:
+        Path(dst).write_bytes(Path(src).read_bytes()[:2])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", cross_device)
+    monkeypatch.setattr(os, "rename", cross_device)
+    monkeypatch.setattr(shutil, "copy2", copy_half_then_fail)
+
+    src = tmp_path / "dl" / "media-x.mp4"
+    src.parent.mkdir()
+    src.write_bytes(b"clip")
+    out_file = tmp_path / "other_mount" / "out.mp4"
+    result = VideoResult(
+        status=VideoStatus(media_id="media-x", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+        local_path=src,
+    )
+
+    with pytest.raises(OSError, match="No space left"):
+        daemon._relocate_video_output_file(result, str(out_file))  # pyright: ignore[reportPrivateUsage]
+
+    assert src.read_bytes() == b"clip"
+    assert list(out_file.parent.iterdir()) == []

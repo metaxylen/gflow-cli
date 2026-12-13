@@ -19,6 +19,7 @@ These are the defaults — overridable per-process via env vars
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -502,14 +503,36 @@ def numbered_path(path: Path, number: int) -> Path:
     return path.parent / f"{path.stem}_{number}{path.suffix}"
 
 
+def move_file(source: Path, target: Path) -> None:
+    """Move ``source`` to ``target``; ``target`` holds the whole file or is left untouched.
+
+    A rename is tried first. Across mounts it raises EXDEV (#1114), so the file is copied
+    to a hidden sibling of ``target`` and renamed into place only once the copy finished
+    (#2036): a copy that fails part-way leaves no partial file and keeps ``source``.
+    """
+    try:
+        os.replace(source, target)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    staging = target.with_name(f".{target.name}.{uuid4().hex}.part")
+    try:
+        shutil.copy2(source, staging)
+        os.replace(staging, target)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+    source.unlink()
+
+
 def relocate_video(item: Any, target: Path) -> Any:
     """Move ``item.local_path`` to ``target``; ``item`` unchanged when there is no file."""
     local_p = cast("Path | None", getattr(item, "local_path", None))
     if local_p is None or not local_p.exists():
         return item
     if local_p != target:
-        # shutil.move, not Path.replace: a rename across mounts raises EXDEV (#1114).
-        shutil.move(local_p, target)
+        move_file(local_p, target)
         return replace(item, local_path=target)
     return item
 
